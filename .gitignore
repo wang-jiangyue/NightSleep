@@ -1,0 +1,16 @@
+# 编译产物（发布时作为 Release 附件上传，不进仓库）
+*.exe
+*.pdb
+*.zip
+
+# 仅本地使用、不发布的内容
+说明.md
+docs/sleep-window-lockdown-plan.md
+docs/app-craft-pro/
+docs/icon-on-desktop.png
+
+# 运行期/临时文件
+last-result.txt
+*.log
+*.tmp
+*.bak
