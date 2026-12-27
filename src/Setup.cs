@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -11,8 +11,8 @@ using Microsoft.Win32;
 internal static class Program
 {
     public const string AppName = "NightSleep";
-    public const string AppTitle = "NightSleep 夜间锁屏";
-    public const string Version = "1.0.0";
+    public const string AppTitle = "NightSleep 强制版";
+    public const string Version = "2.0.0";
 
     public static string InstallDir
     {
@@ -20,7 +20,6 @@ internal static class Program
     }
 
     public static string AppExe { get { return Path.Combine(InstallDir, "NightSleep.exe"); } }
-    public static string UninstallExe { get { return Path.Combine(InstallDir, "uninstall.exe"); } }
 
     [STAThread]
     private static void Main(string[] args)
@@ -29,11 +28,6 @@ internal static class Program
         Application.SetCompatibleTextRenderingDefault(false);
 
         string mode = args.Length > 0 ? args[0].ToLowerInvariant() : "";
-        if (mode == "--uninstall" || mode == "/uninstall")
-        {
-            Installer.UninstallInteractive();
-            return;
-        }
 
         if (!IsAdmin())
         {
@@ -45,12 +39,6 @@ internal static class Program
         if (mode == "--silent")
         {
             bool ok = Installer.Install(delegate(string s) { });
-            Environment.Exit(ok ? 0 : 1);
-        }
-        if (mode == "--silent-uninstall")
-        {
-            bool ok = Installer.Uninstall(delegate(string s) { }, false);
-            if (ok) Installer.ScheduleSelfDelete();
             Environment.Exit(ok ? 0 : 1);
         }
 
@@ -115,8 +103,10 @@ internal static class Installer
             log("正在释放程序文件…");
             Extract("NightSleep.app", Program.AppExe);
 
-            log("正在写入卸载程序…");
-            File.Copy(Application.ExecutablePath, Program.UninstallExe, true);
+            // 强制版不带卸载器；覆盖升级时顺手清掉旧版留下的卸载入口。
+            TryDelete(Path.Combine(Program.InstallDir, "uninstall.exe"));
+            DeleteUninstallKey();
+            TryDeleteConfig();
 
             log("正在创建快捷方式…");
             string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
@@ -125,11 +115,8 @@ internal static class Installer
             Directory.CreateDirectory(startMenu);
             CreateShortcut(Path.Combine(startMenu, "NightSleep.lnk"), Program.AppExe);
 
-            log("正在注册卸载信息…");
-            WriteUninstallKey();
-
             log("正在安装锁屏计划任务…");
-            RunApp("--apply");
+            RunApply();
 
             log("安装完成。");
             return true;
@@ -142,69 +129,22 @@ internal static class Installer
         }
     }
 
-    public static bool Uninstall(Action<string> log, bool interactive)
+    private static void RunApply()
     {
-        try
+        if (!File.Exists(Program.AppExe)) throw new InvalidOperationException("程序文件没有释放成功");
+        var psi = new ProcessStartInfo(Program.AppExe, "--apply");
+        psi.UseShellExecute = false;
+        psi.CreateNoWindow = true;
+        psi.RedirectStandardOutput = true;
+        psi.RedirectStandardError = true;
+        using (var p = Process.Start(psi))
         {
-            LastError = "";
-            if (interactive)
-            {
-                var r = MessageBox.Show(
-                    "确定卸载 NightSleep？\r\n\r\n会删除计划任务、快捷方式和程序文件；你的时段设置会保留。",
-                    Program.AppTitle, MessageBoxButtons.YesNo, MessageBoxIcon.Question);
-                if (r != DialogResult.Yes) return false;
-            }
-
-            if (File.Exists(Program.AppExe))
-            {
-                log("正在移除锁屏计划任务…");
-                RunApp("--uninstall");
-            }
-
-            log("正在删除快捷方式…");
-            TryDelete(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "NightSleep.lnk"));
-            TryDeleteDir(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "NightSleep"));
-
-            log("正在清理注册表…");
-            DeleteUninstallKey();
-
-            log("正在删除程序文件…");
-            return true;
+            p.StandardOutput.ReadToEnd();
+            string err = p.StandardError.ReadToEnd();
+            p.WaitForExit();
+            if (p.ExitCode != 0)
+                throw new InvalidOperationException(err.Trim().Length > 0 ? err.Trim() : "注册锁屏计划任务失败（退出码 " + p.ExitCode + "）");
         }
-        catch (Exception ex)
-        {
-            LastError = ex.Message;
-            log("失败：" + ex.Message);
-            return false;
-        }
-    }
-
-    public static void UninstallInteractive()
-    {
-        var log = new System.Collections.Generic.List<string>();
-        if (!Uninstall(log.Add, true)) return;
-        ScheduleSelfDelete();
-        MessageBox.Show("NightSleep 已卸载。\r\n\r\n时段配置文件在 %LOCALAPPDATA%\\NightSleep，需要的话手动删掉。",
-            Program.AppTitle, MessageBoxButtons.OK, MessageBoxIcon.Information);
-    }
-
-    private static string RunApp(string args)
-    {
-        try
-        {
-            if (!File.Exists(Program.AppExe)) return "";
-            var psi = new ProcessStartInfo(Program.AppExe, args);
-            psi.UseShellExecute = false;
-            psi.CreateNoWindow = true;
-            psi.RedirectStandardError = true;
-            using (var p = Process.Start(psi))
-            {
-                string err = p.StandardError.ReadToEnd();
-                p.WaitForExit();
-                return err;
-            }
-        }
-        catch { return ""; }
     }
 
     private static void CreateShortcut(string lnkPath, string target)
@@ -229,22 +169,6 @@ internal static class Installer
         }
     }
 
-    private static void WriteUninstallKey()
-    {
-        using (var k = OpenKey(true))
-        {
-            if (k == null) return;
-            k.SetValue("DisplayName", Program.AppTitle);
-            k.SetValue("DisplayVersion", Program.Version);
-            k.SetValue("Publisher", "NightSleep");
-            k.SetValue("DisplayIcon", Program.AppExe);
-            k.SetValue("InstallLocation", Program.InstallDir);
-            k.SetValue("UninstallString", "\"" + Program.UninstallExe + "\" --uninstall");
-            k.SetValue("NoModify", 1, RegistryValueKind.DWord);
-            k.SetValue("NoRepair", 1, RegistryValueKind.DWord);
-        }
-    }
-
     private static void DeleteUninstallKey()
     {
         try
@@ -260,23 +184,16 @@ internal static class Installer
         try { if (File.Exists(path)) File.Delete(path); } catch { }
     }
 
-    private static void TryDeleteDir(string path)
-    {
-        try { if (Directory.Exists(path)) Directory.Delete(path, true); } catch { }
-    }
-
-    /// <summary>启动结束后由 cmd 删除整个安装目录（自己删不掉自己）。</summary>
-    public static void ScheduleSelfDelete()
+    // 强制版只用引擎里写死的时段，旧版留在 %LOCALAPPDATA% 的 config.json 等一并清掉，免得误会。
+    private static void TryDeleteConfig()
     {
         try
         {
-            string dir = Program.InstallDir;
-            string cmd = "ping -n 3 127.0.0.1 >nul & rd /s /q \"" + dir + "\"";
-            var psi = new ProcessStartInfo("cmd.exe", "/c " + cmd);
-            psi.UseShellExecute = false;
-            psi.CreateNoWindow = true;
-            psi.WindowStyle = ProcessWindowStyle.Hidden;
-            Process.Start(psi);
+            string local = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "NightSleep");
+            if (Directory.Exists(local)) Directory.Delete(local, true);
+            string data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "NightSleep");
+            foreach (var name in new[] { "t.txt", "_probe.txt", "write-test.tmp", "last-result.txt" })
+                TryDelete(Path.Combine(data, name));
         }
         catch { }
     }
@@ -358,8 +275,7 @@ internal static class Gfx
 internal sealed class SetupForm : Form
 {
     private readonly Rectangle _btnInstall = new Rectangle(20, 300, 150, 44);
-    private readonly Rectangle _btnUninstall = new Rectangle(182, 300, 130, 44);
-    private readonly Rectangle _btnClose = new Rectangle(342, 300, 130, 44);
+    private readonly Rectangle _btnClose = new Rectangle(182, 300, 130, 44);
     private readonly Rectangle _btnX = new Rectangle(444, 16, 28, 28);
     private string _msg = "";
     private Color _msgColor = Gfx.Sub;
@@ -368,7 +284,7 @@ internal sealed class SetupForm : Form
 
     public SetupForm()
     {
-        Text = "NightSleep 安装程序";
+        Text = "NightSleep 强制版 安装程序";
         FormBorderStyle = FormBorderStyle.None;
         StartPosition = FormStartPosition.CenterScreen;
         DoubleBuffered = true;
@@ -385,7 +301,7 @@ internal sealed class SetupForm : Form
         var rgn = CreateRoundRectRgn(0, 0, ClientSize.Width + 1, ClientSize.Height + 1, 18, 18);
         SetWindowRgn(Handle, rgn, true);
 
-        _msg = Installer.IsInstalled() ? "已经装过了，可以直接卸载重装。" : "点「安装」，几十秒就好。";
+        _msg = Installer.IsInstalled() ? "已经装过了，点「安装」会覆盖升级到 " + Program.Version + "。" : "点「安装」，几秒钟就好。";
     }
 
     protected override void OnHandleCreated(EventArgs e)
@@ -410,8 +326,8 @@ internal sealed class SetupForm : Form
         Gfx.PaintBackdrop(g, ClientSize.Width, ClientSize.Height);
 
         DrawMark(g, new Rectangle(20, 18, 40, 40));
-        using (var f = Gfx.F(19, FontStyle.Bold)) g.DrawString("NightSleep", f, new SolidBrush(Gfx.Ink), 70, 18);
-        using (var f = Gfx.F(12, FontStyle.Regular)) g.DrawString("夜间锁屏 · 安装程序 v" + Program.Version, f, new SolidBrush(Gfx.Sub), 71, 42);
+        using (var f = Gfx.F(19, FontStyle.Bold)) g.DrawString("NightSleep 强制版", f, new SolidBrush(Gfx.Ink), 70, 18);
+        using (var f = Gfx.F(12, FontStyle.Regular)) g.DrawString("夜间锁屏 · 强制版安装程序 v" + Program.Version, f, new SolidBrush(Gfx.Sub), 71, 42);
 
         var card = new Rectangle(20, 80, 452, 196);
         Gfx.Glass(g, card, 16, Gfx.Accent, 10);
@@ -422,8 +338,8 @@ internal sealed class SetupForm : Form
         using (var f = Gfx.F(13, FontStyle.Bold)) g.DrawString("说明", f, new SolidBrush(Gfx.Sub), 38, 150);
         using (var f = Gfx.F(12.5f, FontStyle.Regular))
         {
-            var rect = new RectangleF(38, 172, 416, 44);
-            g.DrawString("装完会注册到「应用和功能」，并自动创建桌面快捷方式。\r\n会顺带安装锁屏计划任务，默认时段 13:00-15:00、22:00-07:00。", f, new SolidBrush(Gfx.Sub), rect);
+            var rect = new RectangleF(38, 168, 416, 70);
+            g.DrawString("装完自动创建桌面快捷方式，并安装锁屏计划任务。\r\n锁屏时段固定为 13:00–14:00、22:00–次日 06:00，界面不能改。\r\n强制版不提供卸载入口，改时段或卸载请找 AI。", f, new SolidBrush(Gfx.Sub), rect);
         }
 
         using (var f = Gfx.F(12.5f, FontStyle.Regular))
@@ -431,11 +347,10 @@ internal sealed class SetupForm : Form
 
         DrawX(g);
         DrawButton(g, _btnInstall, "安装", _hover == 0, true);
-        DrawButton(g, _btnUninstall, "卸载", _hover == 1, false);
-        DrawButton(g, _btnClose, "关闭", _hover == 2, false);
+        DrawButton(g, _btnClose, "关闭", _hover == 1, false);
 
         using (var f = Gfx.F(11, FontStyle.Regular))
-            g.DrawString("作者：NightSleep  ·  " + DateTime.Now.Year + "  ·  安装后可在程序里随时改时段", f, new SolidBrush(Gfx.Sub), 22, 372);
+            g.DrawString("作者：NightSleep  ·  " + DateTime.Now.Year + "  ·  强制版：时段固定，界面不可修改", f, new SolidBrush(Gfx.Sub), 22, 372);
     }
 
     private void DrawMark(Graphics g, Rectangle r)
@@ -463,7 +378,7 @@ internal sealed class SetupForm : Form
     {
         using (var path = Gfx.Round(_btnX, _btnX.Height / 2f))
         {
-            using (var br = new SolidBrush(Color.FromArgb(_hover == 3 ? 240 : 190, 255, 255, 255))) g.FillPath(br, path);
+            using (var br = new SolidBrush(Color.FromArgb(_hover == 2 ? 240 : 190, 255, 255, 255))) g.FillPath(br, path);
             using (var pen = new Pen(Color.FromArgb(60, 40, 70, 130), 1f)) g.DrawPath(pen, path);
         }
         using (var pen = new Pen(Gfx.Sub, 1.8f))
@@ -517,9 +432,8 @@ internal sealed class SetupForm : Form
     private int HitTest(Point p)
     {
         if (_btnInstall.Contains(p)) return 0;
-        if (_btnUninstall.Contains(p)) return 1;
-        if (_btnClose.Contains(p)) return 2;
-        if (_btnX.Contains(p)) return 3;
+        if (_btnClose.Contains(p)) return 1;
+        if (_btnX.Contains(p)) return 2;
         return -1;
     }
 
@@ -529,9 +443,8 @@ internal sealed class SetupForm : Form
         switch (HitTest(e.Location))
         {
             case 0: DoInstall(); break;
-            case 1: DoUninstall(); break;
+            case 1: Close(); break;
             case 2: Close(); break;
-            case 3: Close(); break;
         }
         base.OnMouseClick(e);
     }
@@ -556,27 +469,6 @@ internal sealed class SetupForm : Form
             {
                 Flash("安装失败：" + Installer.LastError, Gfx.Bad);
             }
-        }
-        finally { _busy = false; }
-    }
-
-    private void DoUninstall()
-    {
-        if (!Installer.IsInstalled())
-        {
-            Flash("还没安装，没什么可卸的。", Gfx.Sub);
-            return;
-        }
-        _busy = true;
-        try
-        {
-            var log = new System.Collections.Generic.List<string>();
-            Action<string> sink = delegate(string s) { Flash(s, Gfx.Sub); Application.DoEvents(); };
-            if (!Installer.Uninstall(sink, true)) { Flash("已取消。", Gfx.Sub); return; }
-            Installer.ScheduleSelfDelete();
-            MessageBox.Show("已卸载。时段配置还在 %LOCALAPPDATA%\\NightSleep，需要的话手动删。",
-                "NightSleep", MessageBoxButtons.OK, MessageBoxIcon.Information);
-            Close();
         }
         finally { _busy = false; }
     }
